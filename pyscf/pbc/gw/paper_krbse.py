@@ -66,19 +66,19 @@ AO2MO_CASES = ('ao2mo.occ_left', 'ao2mo.vir_left', 'ao2mo.oo_right',
                'ao2mo.ov_right', 'ao2mo.vo_right', 'ao2mo.vv_right')
 CASES = {case_id: paper_krgw_ac.CASES[case_id] for case_id in AO2MO_CASES}
 CASES.update({
-    'response.static': Case('Pia,Qai->PQ', 'Pia', 'Qai', 'PQ', '+1/Nk',
+    'response.static': Case('rPia,rQai->PQ', 'rPia', 'rQai', 'PQ', '+1/Nk',
                             CORPUS, 'response.static'),
     'screened.left': Case('PQ,QR->PR', 'PQ', 'QR', 'PR', '+1',
                           CORPUS, 'screened.left'),
     'screened.right': Case('PQ,QR->PR', 'PQ', 'QR', 'PR', '+1',
                            CORPUS, 'screened.right'),
-    'bse.coulomb': Case('Pia,Pjb->iajb', 'Pia', 'Pjb', 'iajb', '+1',
+    'bse.coulomb': Case('rPia,sPjb->riasjb', 'rPia', 'sPjb', 'riasjb', '+1',
                         CORPUS, 'bse.coulomb'),
-    'bse.screened_left': Case('Pij,PQ->Qij', 'Pij', 'PQ', 'Qij', '+1',
+    'bse.screened_left': Case('rPij,PQ->rQij', 'rPij', 'PQ', 'rQij', '+1',
                               CORPUS, 'bse.screened_left'),
     'bse.screened': Case('Qij,Qab->ijab', 'Qij', 'Qab', 'ijab', '-1',
                          CORPUS, 'bse.screened'),
-    'bse.sigma': Case('iajb,jb->ia', 'iajb', 'jb', 'ia', '+1',
+    'bse.sigma': Case('riasjb,sjb->ria', 'riasjb', 'sjb', 'ria', '+1',
                       CORPUS, 'bse.sigma'),
 })
 
@@ -175,14 +175,13 @@ class KRBSE(lib.StreamObject):
 
 def _accumulate_response(route, chi, q, forward, reverse, forward_idx, reverse_idx):
     nocc = route.nocc
-    for k in range(route.nkpts):
-        kq = int(reverse_idx[k])
-        delta = route.mo_energy[kq, :nocc, None] - route.mo_energy[k, None, nocc:]
-        weight = 1.0 / delta
-        left = forward[kq][:, :nocc, nocc:]
-        right = (reverse[k].transpose(0, 2, 1)[:, nocc:, :nocc]
-                 * weight.T[None])
-        chi[q] += binary(route, 'response.static', left, right, (kq, k), q=q) / route.nkpts
+    kq = numpy.asarray(reverse_idx, dtype=numpy.int64)
+    delta = route.mo_energy[kq, :nocc, None] - route.mo_energy[:, None, nocc:]
+    weight = 1.0 / delta
+    left = forward[kq][:, :, :nocc, nocc:]
+    right = (reverse.transpose(0, 1, 3, 2)[:, :, nocc:, :nocc]
+             * weight.transpose(0, 2, 1)[:, None, :, :])
+    chi[q] += binary(route, 'response.static', left, right, (), q=q) / route.nkpts
 
 
 def build_response(route):
@@ -240,17 +239,15 @@ def build_kernel(route):
     for q in range(nkpts):
         factors, kidx, _ = route.load_q_factors(q)
         if q == 0:
-            for k1 in range(nkpts):
-                for k2 in range(nkpts):
-                    coulomb[k1, :, :, k2] = route.alpha * binary(
-                        route, 'bse.coulomb', factors[k1][:, :nocc, nocc:].conj(),
-                        factors[k2][:, :nocc, nocc:], (k1, k2), q=0)
+            ov = factors[:, :, :nocc, nocc:]
+            coulomb = route.alpha * binary(
+                route, 'bse.coulomb', ov.conj(), ov, (), q=0)
+        left_all = binary(route, 'bse.screened_left',
+                          factors[:, :, :nocc, :nocc].conj(), route.screened[q],
+                          (), q=q)
         for k1 in range(nkpts):
             k2 = int(kidx[k1])
-            left = binary(route, 'bse.screened_left',
-                          factors[k1][:, :nocc, :nocc].conj(), route.screened[q],
-                          (k1, k2), q=q)
-            w = -binary(route, 'bse.screened', left,
+            w = -binary(route, 'bse.screened', left_all[k1],
                         factors[k1][:, nocc:, nocc:], (k1, k2), q=q)
             screened_kernel[k1, :, :, k2] = w.transpose(0, 2, 1, 3)
 
@@ -273,17 +270,12 @@ def paper_route(route):
 
 
 def sigma_response(route, a_matrix, x):
-    '''Apply the TDA matrix with one Eq. (19)/(23) binary per k-point pair.'''
+    '''Apply the TDA matrix as one Rule 2A binary contraction ``riasjb,sjb->ria``.'''
     x = numpy.asarray(x, dtype=numpy.complex128)
     expected = (route.nkpts, route.nocc, route.nvir)
     if x.shape != expected:
         raise ValueError('The response vector must have shape (nkpts, nocc, nvir).')
-    sigma = numpy.zeros_like(x)
-    for k1 in range(route.nkpts):
-        for k2 in range(route.nkpts):
-            sigma[k1] += binary(route, 'bse.sigma', a_matrix[k1, :, :, k2],
-                                x[k2], (k1, k2), q=(k1 - k2) % route.nkpts)
-    return sigma
+    return binary(route, 'bse.sigma', a_matrix, x, (), q=None)
 
 
 def _macs(case, A, B):
@@ -351,6 +343,8 @@ class BinaryRecorder(lib.StreamObject):
             selected = all(call['case'] != case_id for call in self.calls)
         elif self.kptij == 'all':
             selected = True
+        elif len(kptij) == 0:
+            selected = True if q is None else (q in self.kptij)
         elif len(kptij) == 1:
             selected = kptij[0] in self.kptij
         else:

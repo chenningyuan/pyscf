@@ -35,7 +35,7 @@ from pyscf.pbc.lib.kpts_helper import get_kconserv_ria
 
 
 def setUpModule():
-    global cell, kpts, mf, kpts4, mf4
+    global cell, kpts, mf, kpts3, mf3, kpts4, mf4
     # diamond primitive cell with GTH pseudopotentials
     cell = pgto.Cell()
     cell.atom = 'C 0 0 0; C 0.89175 0.89175 0.89175'
@@ -48,14 +48,17 @@ def setUpModule():
     # two k-points off Gamma: complex orbitals and complex DF factors
     kpts = cell.make_kpts([2, 1, 1], scaled_center=[.125, .2, .075])
     mf = run_scf(cell, kpts)
+    # three k-points off Gamma: non-self-inverse momentum group (+k != -k mod 3)
+    kpts3 = cell.make_kpts([3, 1, 1], scaled_center=[.125, .2, .075])
+    mf3 = run_scf(cell, kpts3)
     # four Gamma-centred k-points
     kpts4 = cell.make_kpts([2, 2, 1])
     mf4 = run_scf(cell, kpts4)
 
 
 def tearDownModule():
-    global cell, kpts, mf, kpts4, mf4
-    del cell, kpts, mf, kpts4, mf4
+    global cell, kpts, mf, kpts3, mf3, kpts4, mf4
+    del cell, kpts, mf, kpts3, mf3, kpts4, mf4
 
 
 def run_scf(cell, kpts, jk_route=None, exxdiv=None):
@@ -149,6 +152,12 @@ class KnownValues(unittest.TestCase):
         self.assertLess(res['k'], 1e-9)
         self.assertLess(res['e_tot'], 1e-9)
 
+    def test_route_vs_native_3kpts(self):
+        res = route_check(mf3)
+        self.assertLess(res['j'], 1e-9)
+        self.assertLess(res['k'], 1e-9)
+        self.assertLess(res['e_tot'], 1e-9)
+
     def test_route_vs_native_4kpts(self):
         res = route_check(mf4)
         self.assertLess(res['j'], 1e-9)
@@ -210,10 +219,10 @@ class KnownValues(unittest.TestCase):
         self.assertLess(res['summary'], 1e-9)
 
     def test_scf_energy_through_route(self):
-        # Inside the SCF the energy is Eq. (84): three binaries per k-point with
+        # Inside the SCF the energy is Eq. (84): three full-mesh binaries with
         # the J and K of the Fock matrix.  The products of the last energy
         # evaluation add up to the final energy.
-        for ref in (mf, mf4):
+        for ref in (mf, mf3, mf4):
             mf2 = pscf.KRHF(ref.cell, ref.kpts).density_fit(auxbasis='weigend')
             mf2.conv_tol = 1e-11
             mf2.with_df.jk_route = 'paper'
@@ -228,10 +237,10 @@ class KnownValues(unittest.TestCase):
                 self.assertEqual(counts['energy.hcore'], len(rec.calls) // 3)
                 self.assertGreaterEqual(counts['energy.hcore'], mf2.cycles + 1)
                 terms = [numpy.load(os.path.join(tmp, c['C']['file'])).real.item()
-                         for c in rec.calls[-3 * nkpts:]]
-                e_h = sum(terms[0::3]) / nkpts
-                e_j = sum(terms[1::3]) / (2 * nkpts)
-                e_k = -sum(terms[2::3]) / (4 * nkpts)
+                         for c in rec.calls[-3:]]
+                e_h = terms[0] / nkpts
+                e_j = terms[1] / (2 * nkpts)
+                e_k = -terms[2] / (4 * nkpts)
                 self.assertAlmostEqual(e_h + e_j + e_k, mf2.e_tot - mf2.cell.energy_nuc(), places=9)
                 self.assertAlmostEqual(e_h, mf2.scf_summary['e1'], places=9)
                 self.assertAlmostEqual(e_j, mf2.scf_summary['coul'], places=9)
@@ -275,7 +284,7 @@ class KnownValues(unittest.TestCase):
         mydf = mf.with_df
         dm = mf.make_rdm1()
         nao, naux, nocc, nkpts = cell.nao_nr(), mydf.get_naoaux(), cell.nelectron // 2, len(mf.kpts)
-        size = dict(P=naux, i=nocc, u=nao, v=nao)
+        size = dict(P=naux, i=nocc, u=nao, v=nao, r=nkpts)
         with tempfile.TemporaryDirectory() as tmp:
             mydf.jk_route = 'paper'
             try:
@@ -286,8 +295,8 @@ class KnownValues(unittest.TestCase):
             finally:
                 mydf.jk_route = 'pyscf'
             self.assertIsNone(mydf._binary_recorder)
-            # density 2, Coulomb 2 + 2, exchange 4 + 4, energies 6
-            self.assertEqual(rec.n_calls, 3 * nkpts + 2 * nkpts**2 + 3 * nkpts)
+            # density nk, Coulomb 1 + 1, ao2mo nk^2, exchange nk, energies 3
+            self.assertEqual(rec.n_calls, 2 * nkpts + nkpts**2 + 5)
             self.assertFalse(rec.truncated)
             seen = {}
             for call in rec.calls:
@@ -307,11 +316,13 @@ class KnownValues(unittest.TestCase):
             self.assertEqual(sorted(seen), sorted(paper_jk.CASES))
             for case_id, tuples in seen.items():
                 self.assertEqual(len(tuples), len(set(tuples)))
-            self.assertEqual(seen['exchange.matrix'], [(0, 1)])
+            self.assertEqual(sorted(seen['exchange.matrix']), [(0,), (1,)])
             self.assertEqual(seen['ao2mo.occupied'], [(0, 1)])
-            self.assertEqual(sorted(seen['coulomb.aux_density']), [(0, 0), (1, 1)])
-            self.assertEqual(sorted(seen['coulomb.matrix']), [(0, 0), (1, 1)])
+            self.assertEqual(seen['coulomb.aux_density'], [()])
+            self.assertEqual(seen['coulomb.matrix'], [()])
             self.assertEqual(sorted(seen['density.occupied']), [(0,), (1,)])
+            for case_id in ('energy.hcore', 'energy.coulomb', 'energy.exchange'):
+                self.assertEqual(seen[case_id], [()])
             with open(os.path.join(tmp, 'manifest.json')) as fh:
                 manifest = json.load(fh)
             self.assertEqual(len(manifest['calls']), len(rec.calls))

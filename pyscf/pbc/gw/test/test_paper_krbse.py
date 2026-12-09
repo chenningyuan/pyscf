@@ -165,10 +165,47 @@ class KnownValues(unittest.TestCase):
         self.assertEqual(y_vec[0].shape, x_vec[0].shape)
         self.assertLess(maxabs(y_vec[0]), 1e-14)
 
+    def test_3kpts_non_self_inverse(self):
+        kpts3 = cell.make_kpts([3, 1, 1], scaled_center=[.125, .2, .075])
+        mf3 = scf.KRHF(cell, kpts3).density_fit(auxbasis='weigend')
+        mf3.conv_tol = 1e-11
+        mf3.run()
+        assert mf3.converged
+        r3 = paper_krbse.KRBSE(mf3)
+        ev3 = paper_krbse.paper_route(r3)
+        nk3, nocc, nvir, naux = r3.nkpts, r3.nocc, r3.nvir, r3.naux
+        nao = cell.nao_nr()
+        lov3 = numpy.empty((nk3, nk3), dtype=object)
+        for km in range(nk3):
+            for kn in range(nk3):
+                raw = mf3.with_df.cderi_array().load(mf3.kpts[km], mf3.kpts[kn])
+                if raw.shape[-1] == nao * (nao + 1) // 2:
+                    raw = lib.unpack_tril(raw)
+                raw = raw.reshape(-1, nao**2).astype(complex)
+                moij, ijslice = _conc_mos(mf3.mo_coeff[km], mf3.mo_coeff[kn])[2:]
+                lov3[km, kn] = _ao2mo.r_e2(raw, moij, ijslice, tao=[], ao_loc=None, out=None).reshape(naux, nao, nao)
+        chi_ref = numpy.zeros((nk3, naux, naux), dtype=complex)
+        for q in range(nk3):
+            for k in range(nk3):
+                kq = (k + q) % nk3
+                delta = mf3.mo_energy[kq, :nocc, None] - mf3.mo_energy[k, None, nocc:]
+                chi_ref[q] += numpy.einsum(
+                    'Pia,Qai->PQ', lov3[kq, k][:, :nocc, nocc:],
+                    lov3[k, kq].transpose(0, 2, 1)[:, nocc:, :nocc] * (1 / delta).T[None]) / nk3
+        self.assertLess(maxabs(ev3.response, chi_ref), 1e-10)
+        flat3 = ev3.a_matrix.reshape(nk3 * nocc * nvir, -1)
+        rng = numpy.random.default_rng(20261209)
+        x = rng.standard_normal(flat3.shape[1]) + 1j * rng.standard_normal(flat3.shape[1])
+        sigma = paper_krbse.sigma_response(r3, ev3.a_matrix, x.reshape(nk3, nocc, nvir))
+        self.assertLess(maxabs(sigma.reshape(-1), flat3 @ x), 1e-10)
+        v01 = numpy.einsum('Pia,Pjb->iajb', lov3[0, 0][:, :nocc, nocc:].conj(),
+                           lov3[1, 1][:, :nocc, nocc:])
+        self.assertLess(maxabs(ev3.coulomb_kernel[0, :, :, 1], v01), 1e-10)
+
     def test_recorder(self):
         naux, nocc, nvir, nkpts = route.naux, route.nocc, route.nvir, route.nkpts
         sizes = dict(P=naux, Q=naux, R=naux, i=nocc, j=nocc, a=nvir, b=nvir,
-                     m=route.nmo, n=route.nmo)
+                     m=route.nmo, n=route.nmo, r=nkpts, s=nkpts)
         fresh = paper_krbse.KRBSE(mf)
         with tempfile.TemporaryDirectory() as tmp:
             with fresh.record_binary(tmp, print_calls=False,
@@ -179,14 +216,16 @@ class KnownValues(unittest.TestCase):
             self.assertIsNone(fresh._binary_recorder)
             self.assertEqual(set(call['case'] for call in rec.calls),
                              set(paper_krbse.CASES))
-            self.assertEqual(rec.n_calls, 72)
+            self.assertEqual(rec.n_calls, 12 * nkpts**2 + 4 * nkpts + nkpts**2 + 2)
             for case_id in AO2MO_CASES:
                 self.assertEqual(rec.n_calls_per_case[case_id], 2 * nkpts**2)
-            self.assertEqual(rec.n_calls_per_case['response.static'], nkpts**2)
+            self.assertEqual(rec.n_calls_per_case['response.static'], nkpts)
             self.assertEqual(rec.n_calls_per_case['screened.left'], nkpts)
             self.assertEqual(rec.n_calls_per_case['screened.right'], nkpts)
-            for case_id in ('bse.coulomb', 'bse.screened_left', 'bse.screened', 'bse.sigma'):
-                self.assertEqual(rec.n_calls_per_case[case_id], nkpts**2)
+            self.assertEqual(rec.n_calls_per_case['bse.screened_left'], nkpts)
+            self.assertEqual(rec.n_calls_per_case['bse.screened'], nkpts**2)
+            self.assertEqual(rec.n_calls_per_case['bse.coulomb'], 1)
+            self.assertEqual(rec.n_calls_per_case['bse.sigma'], 1)
             for call in rec.calls:
                 case = paper_krbse.CASES[call['case']]
                 arrays = {}

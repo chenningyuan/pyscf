@@ -71,15 +71,15 @@ CASES = {
     'ao2mo.ov_right': paper_ao2mo.CASES['ao2mo.ov_right'],
     'ao2mo.vo_right': paper_ao2mo.CASES['ao2mo.vo_right'],
     'ao2mo.vv_right': paper_ao2mo.CASES['ao2mo.vv_right'],
-    'response.polarizability': Case('Pia,Qai->PQ', 'Pia', 'Qai', 'PQ', '+2/Nk',
+    'response.polarizability': Case('rPia,rQai->PQ', 'rPia', 'rQai', 'PQ', '+2/Nk',
                                     CORPUS, 'response.polarizability'),
-    'screened.left': Case('Pnm,PQ->Qnm', 'Pnm', 'PQ', 'Qnm', '+1',
+    'screened.left': Case('rPnm,PQ->rQnm', 'rPnm', 'PQ', 'rQnm', '+1',
                           CORPUS, 'screened.left'),
     'sigma.contract': Case('mnQ,nQl->mnl', 'mnQ', 'nQl', 'mnl', '+1',
                            CORPUS, 'sigma.contract'),
     'sigma.green': Case('mnl,m->nl', 'mnl', 'm', 'nl', '-1/(pi*Nk)',
                         CORPUS, 'sigma.green'),
-    'sigma.exchange': Case('Pip,Piq->pq', 'Pip', 'Piq', 'pq', '-1/Nk',
+    'sigma.exchange': Case('rPip,rPiq->pq', 'rPip', 'rPiq', 'pq', '-1/Nk',
                            CORPUS, 'sigma.exchange'),
 }
 
@@ -147,17 +147,16 @@ def load_q_factors(gw, q, mo_coeff=None):
 
 
 def get_rho_response(gw, omega, mo_energy, Lia, kidx, q=None):
-    '''Eq. (24), including its paper coefficient ``2/Nk``.'''
-    nkpts, naux, nocc, nvir = Lia.shape
-    pi = numpy.zeros((naux, naux), dtype=numpy.complex128)
-    for k in range(nkpts):
-        ka = int(kidx[k])
-        delta = mo_energy[k, :nocc, None] - mo_energy[ka, None, nocc:]
-        weight = delta / (omega**2 + delta**2)
-        pi += 2 * binary(gw, 'response.polarizability', Lia[k] * weight,
-                         Lia[k].transpose(0, 2, 1).conj(), (k, ka), q=q,
-                         frequency=float(omega)) / nkpts
-    return pi
+    '''Eq. (24), including its paper coefficient ``2/Nk`` (Rule 2A contracted ``r``).'''
+    nkpts = Lia.shape[0]
+    nocc = Lia.shape[2]
+    ka = numpy.asarray(kidx, dtype=numpy.int64)
+    delta = mo_energy[:, :nocc, None] - mo_energy[ka, None, nocc:]
+    weight = delta / (omega**2 + delta**2)
+    left = Lia * weight[:, None, :, :]
+    right = Lia.transpose(0, 1, 3, 2).conj()
+    return 2 * binary(gw, 'response.polarizability', left, right, (), q=q,
+                      frequency=float(omega)) / nkpts
 
 
 def get_sigma(gw, freqs, wts, ef, mo_energy, orbs=None, kptlist=None,
@@ -212,11 +211,12 @@ def get_sigma(gw, freqs, wts, ef, mo_energy, orbs=None, kptlist=None,
             response = get_rho_response(gw, freq, mo_energy, lia, kidx, q)
             screened = numpy.linalg.inv(identity - 2 * response) - identity
             g0 = wts[w] * emo / (emo**2 + freq**2)
+            left_all = binary(gw, 'screened.left', factors.conj(), screened,
+                              (), q=q, frequency=float(freq))
             for k, kn in enumerate(kptlist):
                 km = int(kidx_r[kn])
                 kptij = (km, kn)
-                left = binary(gw, 'screened.left', factors[km].conj(), screened,
-                              kptij, q=q, frequency=float(freq))
+                left = left_all[km]
                 contracted = binary(gw, 'sigma.contract', left.transpose(2, 1, 0),
                                     factors[km].transpose(1, 0, 2), kptij, q=q,
                                     frequency=float(freq)).transpose(1, 0, 2)
@@ -245,11 +245,12 @@ def get_sigma_exchange(gw, mo_coeff_full=None, mo_occ_full=None):
     if gw.nmo != nao or mo_coeff_full[0].shape[1] != nao:
         raise NotImplementedError('The GW paper route requires the full MO space.')
     _check_memory(gw, 1)
+    kidx_r_all = [_kpoint_tables(gw, q)[1] for q in range(nkpts)]
     vk = numpy.zeros((nkpts, nao, nao), dtype=numpy.complex128)
-    for q in range(nkpts):
-        _, kidx_r = _kpoint_tables(gw, q)
-        for kn in range(nkpts):
-            km = int(kidx_r[kn])
+    for kn in range(nkpts):
+        factors_list = []
+        for q in range(nkpts):
+            km = int(kidx_r_all[q][kn])
             kptij = (km, kn)
             lpq = _load_pair(gw, km, kn)
             left = binary(gw, 'ao2mo.occ_left', lpq,
@@ -258,9 +259,10 @@ def get_sigma_exchange(gw, mo_coeff_full=None, mo_occ_full=None):
                         mo_coeff_full[kn][:, :nocc], kptij, q=q)
             ov = binary(gw, 'ao2mo.ov_right', left,
                         mo_coeff_full[kn][:, nocc:], kptij, q=q)
-            factors = numpy.concatenate((oo, ov), axis=2)
-            vk[kn] -= binary(gw, 'sigma.exchange', factors.conj(), factors,
-                             kptij, q=q) / nkpts
+            factors_list.append(numpy.concatenate((oo, ov), axis=2))
+        factors_kn = numpy.stack(factors_list, axis=0)
+        vk[kn] = -binary(gw, 'sigma.exchange', factors_kn.conj(), factors_kn,
+                         (kn,), q=None) / nkpts
     return vk
 
 
@@ -329,6 +331,10 @@ class BinaryRecorder(lib.StreamObject):
             selected = all(call['case'] != case_id for call in self.calls)
         elif self.kptij == 'all':
             selected = True
+        elif len(kptij) == 0:
+            selected = True if q is None else (q in self.kptij)
+        elif len(kptij) == 1:
+            selected = kptij[0] in self.kptij
         else:
             selected = kptij == self.kptij
         saved = ''

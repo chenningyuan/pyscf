@@ -26,10 +26,12 @@ loops and denominator handling, but every tabled tensor product passes through
 tensors enter this route.
 
 Enable with ``cc.ccsd_route = 'paper'``.  ``cc.binary_backend`` replaces
-``numpy.einsum`` and ``cc.record_binary(outdir)`` records operands.  Momentum
-tuples are call metadata, never extra tensor extents.  The default recorder
-selection saves the first call of each of the 40 cases; ``kptij='all'`` saves
-every call and an explicit tuple selects that exact momentum tuple.
+``numpy.einsum`` and ``cc.record_binary(outdir)`` records operands.  Under
+Rule 2A, contracted or operand-reusing momentum axes enter the binary
+contractions with labels ``r, s, t`` (extent ``nk``), while conserved channel
+momenta and pure-batch momentum indices remain call metadata.  The default
+recorder selection saves the first call of each of the 40 cases; ``kptij='all'``
+saves every call and an explicit tuple selects that exact momentum tuple.
 
 The route holds W_oooo, W_vvvv, W_voov, and W_vovo as whole native k-point
 arrays and raises ``MemoryError`` instead of activating native disk blocking.
@@ -54,48 +56,56 @@ CORPUS = 'pbc_rccsd_corpus'
 Case = namedtuple('Case', ['equation', 'a', 'b', 'c', 'coefficient', 'aliases'],
                   defaults=[()])
 CASES = {
-    'tau.t1_outer': Case('ia,jb->ijab', 'ia', 'jb', 'ijab', '+1',
-                         ('ia,jb->ijab',) * 4),
-    'fki.tau': Case('klcd,ilcd->ki', 'klcd', 'ilcd', 'ki', '+1', ('klcd,ilcd->ki',)),
-    'fac.tau': Case('klcd,klad->ac', 'klcd', 'klad', 'ac', '-1', ('klcd,klad->ac',)),
-    'fkc.t1': Case('klcd,ld->kc', 'klcd', 'ld', 'kc', '+1'),
+    'tau.t1_outer': Case('ria,sjb->rsijab', 'ria', 'sjb', 'rsijab', '+1',
+                         ('ria,sjb->rsijab',) * 4),
+    'fki.tau': Case('rsklcd,rsilcd->ki', 'rsklcd', 'rsilcd', 'ki', '+1',
+                    ('rsklcd,rsilcd->ki',)),
+    'fac.tau': Case('rsklcd,rsklad->ac', 'rsklcd', 'rsklad', 'ac', '-1',
+                    ('rsklcd,rsklad->ac',)),
+    'fkc.t1': Case('rsklcd,sld->rkc', 'rsklcd', 'sld', 'rkc', '+1'),
     'lki.fock_t1': Case('kc,ic->ki', 'kc', 'ic', 'ki', '+1'),
-    'lki.w': Case('klic,lc->ki', 'klic', 'lc', 'ki', '+1', ('lkic,lc->ki',)),
+    'lki.w': Case('rsklic,slc->rki', 'rsklic', 'slc', 'rki', '+1',
+                  ('rslkic,slc->rki',)),
     'lac.fock_t1': Case('kc,ka->ac', 'kc', 'ka', 'ac', '-1'),
-    'lac.vovv': Case('akcd,kd->ac', 'akcd', 'kd', 'ac', '+1'),
-    'woooo.t1': Case('klic,jc->klij', 'klic', 'jc', 'klij', '+1', ('lkjc,ic->klij',)),
-    'woooo.tau': Case('klcd,ijcd->klij', 'klcd', 'ijcd', 'klij', '+1', ('klcd,ijcd->klij',)),
-    'wvvvv.t1': Case('akcd,kb->abcd', 'akcd', 'kb', 'abcd', '-1', ('bkdc,ka->abcd',)),
-    'wvoov.t1_virtual': Case('akdc,id->akic', 'akdc', 'id', 'akic', '+1'),
-    'wvoov.t1_occupied': Case('lkic,la->akic', 'lkic', 'la', 'akic', '-1'),
-    'wvoov.tau': Case('klcd,liad->akic', 'klcd', 'liad', 'akic', '-1/2'),
-    'wvoov.exchange': Case('klcd,ilad->akic', 'klcd', 'ilad', 'akic', '+1/2'),
-    'wvovo.t1_virtual': Case('akcd,id->akci', 'akcd', 'id', 'akci', '+1'),
-    'wvovo.t1_occupied': Case('klic,la->akci', 'klic', 'la', 'akci', '-1'),
-    'wvovo.tau': Case('lkcd,liad->akci', 'lkcd', 'liad', 'akci', '-1/2'),
-    't2.vvvv': Case('abcd,ijcd->ijab', 'abcd', 'ijcd', 'ijab', '+1'),
-    't2.virtual_dress': Case('kbic,ka->abic', 'kbic', 'ka', 'abic', '-1'),
-    't2.occupied_dress': Case('akic,jc->akij', 'akic', 'jc', 'akij', '+1'),
-    't2.lvv': Case('ac,ijcb->ijab', 'ac', 'ijcb', 'ijab', '+1'),
-    't2.loo': Case('ki,kjab->ijab', 'ki', 'kjab', 'ijab', '-1'),
-    't2.virtual': Case('abic,jc->ijab', 'abic', 'jc', 'ijab', '+1'),
-    't2.occupied': Case('akij,kb->ijab', 'akij', 'kb', 'ijab', '-1'),
-    't2.wvoov_exchange': Case('akic,kjbc->ijab', 'akic', 'kjbc', 'ijab', '-1'),
-    't2.wvovo_exchange': Case('bkci,kjac->ijab', 'bkci', 'kjac', 'ijab', '-1'),
-    't2.oooo': Case('klij,klab->ijab', 'klij', 'klab', 'ijab', '+1/2'),
-    't2.wvoov_wvovo': Case('akic,kjcb->ijab', 'akic', 'kjcb', 'ijab', '+1',
-                           ('akci,kjcb->ijab',)),
-    'energy.w': Case('ijab,ijab->', 'ijab', 'ijab', '', '+1/Nk', ('ijab,ijba->',)),
-    'energy.t1_fov': Case('ia,ia->', 'ia', 'ia', '', '+2/Nk'),
-    't1.outer_sv': Case('ic,kd->ikcd', 'ic', 'kd', 'ikcd', '+1'),
-    't1.outer_so': Case('ka,lc->klac', 'ka', 'lc', 'klac', '+1'),
+    'lac.vovv': Case('rsakcd,skd->rac', 'rsakcd', 'skd', 'rac', '+1'),
+    'woooo.t1': Case('rsklic,jc->rsklij', 'rsklic', 'jc', 'rsklij', '+1',
+                     ('rslkjc,ic->rsklij',)),
+    'woooo.tau': Case('rtklcd,stijcd->rsklij', 'rtklcd', 'stijcd', 'rsklij', '+1',
+                      ('rtklcd,stijcd->rsklij',)),
+    'wvvvv.t1': Case('rsakcd,kb->rsabcd', 'rsakcd', 'kb', 'rsabcd', '-1',
+                     ('rsbkdc,ka->rsabcd',)),
+    'wvoov.t1_virtual': Case('rsakdc,id->rsakic', 'rsakdc', 'id', 'rsakic', '+1'),
+    'wvoov.t1_occupied': Case('rslkic,la->rsakic', 'rslkic', 'la', 'rsakic', '-1'),
+    'wvoov.tau': Case('rsklcd,stliad->trakic', 'rsklcd', 'stliad', 'trakic', '-1/2'),
+    'wvoov.exchange': Case('rsklcd,stilad->trakic', 'rsklcd', 'stilad', 'trakic', '+1/2'),
+    'wvovo.t1_virtual': Case('rsakcd,id->rsakci', 'rsakcd', 'id', 'rsakci', '+1'),
+    'wvovo.t1_occupied': Case('rsklic,la->rsakci', 'rsklic', 'la', 'rsakci', '-1'),
+    'wvovo.tau': Case('rslkcd,stliad->trakci', 'rslkcd', 'stliad', 'trakci', '-1/2'),
+    't2.vvvv': Case('rsabcd,tsijcd->trijab', 'rsabcd', 'tsijcd', 'trijab', '+1'),
+    't2.virtual_dress': Case('rskbic,ka->rsabic', 'rskbic', 'ka', 'rsabic', '-1'),
+    't2.occupied_dress': Case('rsakic,jc->rsakij', 'rsakic', 'jc', 'rsakij', '+1'),
+    't2.lvv': Case('ac,rsijcb->rsijab', 'ac', 'rsijcb', 'rsijab', '+1'),
+    't2.loo': Case('ki,rskjab->rsijab', 'ki', 'rskjab', 'rsijab', '-1'),
+    't2.virtual': Case('rsabic,jc->rsijab', 'rsabic', 'jc', 'rsijab', '+1'),
+    't2.occupied': Case('rsakij,kb->rsijab', 'rsakij', 'kb', 'rsijab', '-1'),
+    't2.wvoov_exchange': Case('rsakic,stkjbc->rtijab', 'rsakic', 'stkjbc', 'rtijab', '-1'),
+    't2.wvovo_exchange': Case('rsbkci,stkjac->rtijab', 'rsbkci', 'stkjac', 'rtijab', '-1'),
+    't2.oooo': Case('rsklij,rtklab->stijab', 'rsklij', 'rtklab', 'stijab', '+1/2'),
+    't2.wvoov_wvovo': Case('rsakic,stkjcb->rtijab', 'rsakic', 'stkjcb', 'rtijab', '+1',
+                           ('rsakci,stkjcb->rtijab',)),
+    'energy.w': Case('rstijab,rstijab->', 'rstijab', 'rstijab', '', '+1/Nk',
+                     ('rstijab,rstijba->',)),
+    'energy.t1_fov': Case('ria,ria->', 'ria', 'ria', '', '+2/Nk'),
+    't1.outer_sv': Case('ric,skd->rsikcd', 'ric', 'skd', 'rsikcd', '+1'),
+    't1.outer_so': Case('rka,slc->rsklac', 'rka', 'slc', 'rsklac', '+1'),
     't1.fock_t1t1': Case('kc,ikac->ia', 'kc', 'ikac', 'ia', '-2'),
     't1.fvv': Case('ac,ic->ia', 'ac', 'ic', 'ia', '+1'),
     't1.foo': Case('ki,ka->ia', 'ki', 'ka', 'ia', '-1'),
-    't1.fov_theta': Case('kc,kica->ia', 'kc', 'kica', 'ia', '+1'),
-    't1.w': Case('akic,kc->ia', 'akic', 'kc', 'ia', '+1', ('kaic,kc->ia',)),
-    't1.svovv': Case('akcd,ikcd->ia', 'akcd', 'ikcd', 'ia', '+1'),
-    't1.sooov': Case('klic,klac->ia', 'klic', 'klac', 'ia', '-1'),
+    't1.fov_theta': Case('rkc,srkica->sia', 'rkc', 'srkica', 'sia', '+1'),
+    't1.w': Case('rsakic,skc->ria', 'rsakic', 'skc', 'ria', '+1',
+                 ('rskaic,skc->ria',)),
+    't1.svovv': Case('rsakcd,rsikcd->ia', 'rsakcd', 'rsikcd', 'ia', '+1'),
+    't1.sooov': Case('rsklic,rsklac->ia', 'rsklic', 'rsklac', 'ia', '-1'),
 }
 
 
@@ -134,142 +144,142 @@ def _check_memory(cc, t1):
             % (need, avail, cc.max_memory))
 
 
+def _pp_partner(kconserv, Q):
+    '''Partner k2 such that k1 + k2 == k0 + kQ (mod G).'''
+    return kconserv[0, :, Q]
+
+
+def _ph_minus(kconserv, q):
+    '''Partner k2 such that k1 - k2 == kq - k0 (mod G).'''
+    return kconserv[:, q, 0]
+
+
+def _ph_plus(kconserv, q):
+    '''Partner k2 such that k2 - k1 == kq - k0 (mod G).'''
+    return kconserv[:, 0, q]
+
+
 def intermediates(cc, t1, t2, eris):
-    '''Build native F/L/W arrays with one binary per momentum-sector contraction.'''
+    '''Build native F/L/W arrays via Rule 2A conserved-sector contractions.'''
     nkpts, nocc, nvir = t1.shape
     kconserv = cc.khelper.kconserv
+    k_all = numpy.arange(nkpts)
+    r_col = k_all[:, None]
+    s_row = k_all[None, :]
     fock = eris.fock
     fov = fock[:, :nocc, nocc:]
 
+    t1_outer = _outer(cc, t1, t1, ())
+    tau = t2.copy()
+    tau[r_col, s_row, r_col] += t1_outer
+
     Foo = fock[:, :nocc, :nocc].copy()
     for ki in range(nkpts):
-        for kl in range(nkpts):
-            for kc in range(nkpts):
-                kd = kconserv[ki, kc, kl]
-                vertex = (2 * eris.oovv[ki, kl, kc]
-                          - eris.oovv[ki, kl, kd].transpose(0, 1, 3, 2))
-                tau = t2[ki, kl, kc].copy()
-                if ki == kc and kl == kd:
-                    tau += _outer(cc, t1[ki], t1[kl], (ki, kl, kc, kd))
-                Foo[ki] += binary(cc, 'fki.tau', vertex, tau, (ki, kl, kc, kd))
+        kd_idx = kconserv[ki, s_row, r_col]
+        vertex = (2 * eris.oovv[ki]
+                  - eris.oovv[ki, r_col, kd_idx].transpose(0, 1, 2, 3, 5, 4))
+        Foo[ki] += binary(cc, 'fki.tau', vertex, tau[ki], (ki,))
 
     Fvv = fock[:, nocc:, nocc:].copy()
     for ka in range(nkpts):
-        for kl in range(nkpts):
-            for kk in range(nkpts):
-                kd = kconserv[kk, ka, kl]
-                vertex = (2 * eris.oovv[kk, kl, ka]
-                          - eris.oovv[kk, kl, kd].transpose(0, 1, 3, 2))
-                tau = t2[kk, kl, ka].copy()
-                if kk == ka and kl == kd:
-                    tau += _outer(cc, t1[ka], t1[kl], (kk, kl, ka, kd))
-                Fvv[ka] -= binary(cc, 'fac.tau', vertex, tau, (kk, kl, ka, kd))
+        kd_idx = kconserv[r_col, ka, s_row]
+        vertex = (2 * eris.oovv[:, :, ka]
+                  - eris.oovv[r_col, s_row, kd_idx].transpose(0, 1, 2, 3, 5, 4))
+        Fvv[ka] -= binary(cc, 'fac.tau', vertex, tau[:, :, ka], (ka,))
 
-    Fov = fov.copy()
-    for kk in range(nkpts):
-        for kl in range(nkpts):
-            vertex = (2 * eris.oovv[kk, kl, kk]
-                      - eris.oovv[kk, kl, kl].transpose(0, 1, 3, 2))
-            Fov[kk] += binary(cc, 'fkc.t1', vertex, t1[kl], (kk, kl))
+    vertex = (2 * eris.oovv[r_col, s_row, r_col]
+              - eris.oovv[r_col, s_row, s_row].transpose(0, 1, 2, 3, 5, 4))
+    Fov = fov + binary(cc, 'fkc.t1', vertex, t1, ())
 
     Loo = Foo.copy()
     for ki in range(nkpts):
         Loo[ki] += binary(cc, 'lki.fock_t1', fov[ki], t1[ki], (ki,))
-        for kl in range(nkpts):
-            vertex = (2 * eris.ooov[ki, kl, ki]
-                      - eris.ooov[kl, ki, ki].transpose(1, 0, 2, 3))
-            Loo[ki] += binary(cc, 'lki.w', vertex, t1[kl], (ki, kl))
+    vertex = (2 * eris.ooov[r_col, s_row, r_col]
+              - eris.ooov[s_row, r_col, r_col].transpose(0, 1, 3, 2, 4, 5))
+    Loo += binary(cc, 'lki.w', vertex, t1, ())
 
     Lvv = Fvv.copy()
     for ka in range(nkpts):
         Lvv[ka] -= binary(cc, 'lac.fock_t1', fov[ka], t1[ka], (ka,))
-        for kk in range(nkpts):
-            vertex = (2 * eris.vovv[ka, kk, ka]
-                      - eris.vovv[ka, kk, kk].transpose(0, 1, 3, 2))
-            Lvv[ka] += binary(cc, 'lac.vovv', vertex, t1[kk], (ka, kk))
+    vertex = (2 * eris.vovv[r_col, s_row, r_col]
+              - eris.vovv[r_col, s_row, s_row].transpose(0, 1, 2, 3, 5, 4))
+    Lvv += binary(cc, 'lac.vovv', vertex, t1, ())
 
-    Woooo = numpy.empty_like(eris.oooo)
+    Woooo = eris.oooo.copy()
+    for kj in range(nkpts):
+        ki_idx = kconserv[r_col, kj, s_row]
+        Woooo[r_col, s_row, ki_idx] += binary(
+            cc, 'woooo.t1', eris.ooov[r_col, s_row, ki_idx], t1[kj], (kj,))
+    for ki in range(nkpts):
+        kj_idx = kconserv[r_col, ki, s_row]
+        Woooo[:, :, ki] += binary(
+            cc, 'woooo.t1', eris.ooov[s_row, r_col, kj_idx], t1[ki], (ki,),
+            equation='rslkjc,ic->rsklij')
+    for Q in range(nkpts):
+        pp_Q = _pp_partner(kconserv, Q)
+        A = eris.oovv[r_col, pp_Q[r_col], s_row]
+        B = tau[r_col, pp_Q[r_col], s_row]
+        Woooo[r_col, pp_Q[r_col], s_row] += binary(cc, 'woooo.tau', A, B, (Q,))
     for kk in range(nkpts):
-        for kl in range(kk + 1):
-            for ki in range(nkpts):
-                kj = kconserv[kk, ki, kl]
-                meta = (kk, kl, ki, kj)
-                value = eris.oooo[kk, kl, ki].copy()
-                value += binary(cc, 'woooo.t1', eris.ooov[kk, kl, ki], t1[kj], meta)
-                value += binary(cc, 'woooo.t1', eris.ooov[kl, kk, kj], t1[ki], meta,
-                                equation='lkjc,ic->klij')
-                for kc in range(nkpts):
-                    kd = kconserv[ki, kc, kj]
-                    tau = t2[ki, kj, kc].copy()
-                    if ki == kc and kj == kd:
-                        tau += _outer(cc, t1[ki], t1[kj], (ki, kj, kc, kd))
-                    value += binary(cc, 'woooo.tau', eris.oovv[kk, kl, kc], tau,
-                                    (kk, kl, ki, kj, kc, kd))
-                Woooo[kk, kl, ki] = value
         for kl in range(kk + 1):
             for ki in range(nkpts):
                 kj = kconserv[kk, ki, kl]
                 Woooo[kl, kk, kj] = Woooo[kk, kl, ki].transpose(1, 0, 3, 2)
 
-    Wvvvv = numpy.empty_like(eris.vvvv)
+    Wvvvv = eris.vvvv.copy()
+    for kb in range(nkpts):
+        Wvvvv[:, kb, :] -= binary(cc, 'wvvvv.t1', eris.vovv[:, kb, :], t1[kb], (kb,))
     for ka in range(nkpts):
-        for kb in range(ka + 1):
-            for kc in range(nkpts):
-                kd = kconserv[ka, kc, kb]
-                meta = (ka, kb, kc, kd)
-                value = eris.vvvv[ka, kb, kc].copy()
-                value -= binary(cc, 'wvvvv.t1', eris.vovv[ka, kb, kc], t1[kb], meta)
-                value -= binary(cc, 'wvvvv.t1', eris.vovv[kb, ka, kd], t1[ka], meta,
-                                equation='bkdc,ka->abcd')
-                Wvvvv[ka, kb, kc] = value
+        kd_idx = kconserv[ka, s_row, r_col]
+        Wvvvv[ka] -= binary(
+            cc, 'wvvvv.t1', eris.vovv[r_col, ka, kd_idx], t1[ka], (ka,),
+            equation='rsbkdc,ka->rsabcd')
+    for ka in range(nkpts):
         for kb in range(ka + 1):
             for kc in range(nkpts):
                 kd = kconserv[ka, kc, kb]
                 Wvvvv[kb, ka, kd] = Wvvvv[ka, kb, kc].transpose(1, 0, 3, 2)
 
-    Wvoov = numpy.empty_like(eris.voov)
-    for ka in range(nkpts):
-        for kk in range(nkpts):
-            for ki in range(nkpts):
-                kc = kconserv[ka, ki, kk]
-                meta = (ka, kk, ki, kc)
-                value = eris.voov[ka, kk, ki].copy()
-                value += binary(cc, 'wvoov.t1_virtual', eris.vovv[ka, kk, ki],
-                                t1[ki], meta)
-                value -= binary(cc, 'wvoov.t1_occupied', eris.ooov[ka, kk, ki],
-                                t1[ka], meta)
-                for kl in range(nkpts):
-                    kd = kconserv[kl, kc, kk]
-                    tau = t2[kl, ki, ka].copy()
-                    if kl == ka:
-                        tau += 2 * _outer(cc, t1[ki], t1[ka], (kl, ki, ka, kd)).transpose(1, 0, 3, 2)
-                    value -= .5 * binary(cc, 'wvoov.tau', eris.oovv[kk, kl, kc],
-                                         tau, (ka, kk, ki, kc, kl, kd))
-                    vertex = (2 * eris.oovv[kk, kl, kc]
-                              - eris.oovv[kl, kk, kc].transpose(1, 0, 2, 3))
-                    value += .5 * binary(cc, 'wvoov.exchange', vertex,
-                                         t2[ki, kl, ka], (ka, kk, ki, kc, kl, kd))
-                Wvoov[ka, kk, ki] = value
+    # Wvoov and Wvovo use tau2 = t2 + 2 * t1_outer on the diagonal block.
+    tau[r_col, s_row, r_col] += t1_outer
 
-    Wvovo = numpy.empty((nkpts, nkpts, nkpts, nvir, nocc, nvir, nocc), dtype=t1.dtype)
+    Wvoov = eris.voov.copy()
+    for ki in range(nkpts):
+        Wvoov[:, :, ki] += binary(cc, 'wvoov.t1_virtual', eris.vovv[:, :, ki], t1[ki], (ki,))
     for ka in range(nkpts):
-        for kk in range(nkpts):
-            for kc in range(nkpts):
-                ki = kconserv[ka, kc, kk]
-                meta = (ka, kk, kc, ki)
-                value = eris.ovov[kk, ka, ki].transpose(1, 0, 3, 2).copy()
-                value += binary(cc, 'wvovo.t1_virtual', eris.vovv[ka, kk, kc],
-                                t1[ki], meta)
-                value -= binary(cc, 'wvovo.t1_occupied', eris.ooov[kk, ka, ki],
-                                t1[ka], meta)
-                for kl in range(nkpts):
-                    kd = kconserv[kl, kc, kk]
-                    tau = t2[kl, ki, ka].copy()
-                    if kl == ka:
-                        tau += 2 * _outer(cc, t1[ki], t1[ka], (kl, ki, ka, kd)).transpose(1, 0, 3, 2)
-                    value -= .5 * binary(cc, 'wvovo.tau', eris.oovv[kl, kk, kc],
-                                         tau, (ka, kk, kc, ki, kl, kd))
-                Wvovo[ka, kk, kc] = value
+        Wvoov[ka] -= binary(cc, 'wvoov.t1_occupied', eris.ooov[ka], t1[ka], (ka,))
+    for q in range(nkpts):
+        kc_r = _ph_plus(kconserv, q)[:, None]
+        ki_t = _ph_minus(kconserv, q)[None, :]
+        ki_col = _ph_minus(kconserv, q)[:, None]
+        A_tau = eris.oovv[r_col, s_row, kc_r]
+        B_tau = tau[r_col, ki_t, s_row]
+        Wvoov[r_col, s_row, ki_col] -= .5 * binary(cc, 'wvoov.tau', A_tau, B_tau, (q,))
+        A_ex = (2 * A_tau
+                - eris.oovv[s_row, r_col, kc_r].transpose(0, 1, 3, 2, 4, 5))
+        B_ex = t2[ki_t, r_col, s_row]
+        Wvoov[r_col, s_row, ki_col] += .5 * binary(cc, 'wvoov.exchange', A_ex, B_ex, (q,))
+
+    ka_3 = k_all[:, None, None]
+    kk_3 = k_all[None, :, None]
+    kc_3 = k_all[None, None, :]
+    ki_3 = kconserv[ka_3, kc_3, kk_3]
+    Wvovo = eris.ovov[kk_3, ka_3, ki_3].transpose(0, 1, 2, 4, 3, 6, 5).copy()
+    for ki in range(nkpts):
+        kc_idx = kconserv[r_col, ki, s_row]
+        Wvovo[r_col, s_row, kc_idx] += binary(
+            cc, 'wvovo.t1_virtual', eris.vovv[r_col, s_row, kc_idx], t1[ki], (ki,))
+    for ka in range(nkpts):
+        ki_idx = kconserv[ka, s_row, r_col]
+        Wvovo[ka] -= binary(
+            cc, 'wvovo.t1_occupied', eris.ooov[r_col, ka, ki_idx], t1[ka], (ka,))
+    for q in range(nkpts):
+        kc_r = _ph_plus(kconserv, q)[:, None]
+        kc_row = _ph_plus(kconserv, q)[None, :]
+        ki_t = _ph_minus(kconserv, q)[None, :]
+        A = eris.oovv[s_row, r_col, kc_r]
+        B = tau[r_col, ki_t, s_row]
+        Wvovo[r_col, s_row, kc_row] -= .5 * binary(cc, 'wvovo.tau', A, B, (q,))
 
     return dict(Foo=Foo, Fvv=Fvv, Fov=Fov, Loo=Loo, Lvv=Lvv, Woooo=Woooo,
                 Wvvvv=Wvvvv, Wvoov=Wvoov, Wvovo=Wvovo)
@@ -278,110 +288,136 @@ def intermediates(cc, t1, t2, eris):
 def _t1_residual(cc, t1, t2, eris, imd):
     nkpts, nocc, nvir = t1.shape
     kconserv = cc.khelper.kconserv
+    k_all = numpy.arange(nkpts)
+    r_col = k_all[:, None]
+    s_row = k_all[None, :]
     fov = eris.fock[:, :nocc, nocc:]
     r1 = numpy.array(fov, dtype=t1.dtype).conj()
     Foo, Fvv, Fov = imd['Foo'], imd['Fvv'], imd['Fov']
+
+    t1_outer = _outer(cc, t1, t1, ())
     for ka in range(nkpts):
-        ki = ka
-        outer = _outer(cc, t1[ka], t1[ki], (ka, ki)).transpose(1, 0, 2, 3)
-        r1[ka] -= 2 * binary(cc, 't1.fock_t1t1', fov[ki], outer, (ki, ka))
-        r1[ka] += binary(cc, 't1.fvv', Fvv[ka], t1[ki], (ka, ki))
-        r1[ka] -= binary(cc, 't1.foo', Foo[ki], t1[ka], (ki, ka))
-        tau_term = numpy.empty((nkpts, nocc, nocc, nvir, nvir), dtype=t1.dtype)
-        for kk in range(nkpts):
-            tau_term[kk] = (2 * t2[kk, ki, kk]
-                            - t2[ki, kk, kk].transpose(1, 0, 2, 3))
-        tau_term[ka] += outer.transpose(1, 0, 3, 2)
-        for kk in range(nkpts):
-            kc = kk
-            r1[ka] += binary(cc, 't1.fov_theta', Fov[kc], tau_term[kk], (ka, kk, kc))
-            vertex = (2 * eris.voov[ka, kk, ki]
-                      - eris.ovov[kk, ka, ki].transpose(1, 0, 2, 3))
-            r1[ka] += binary(cc, 't1.w', vertex, t1[kc], (ka, kk, ki, kc))
-            for kc2 in range(nkpts):
-                kd = kconserv[ka, kc2, kk]
-                svovv = (2 * eris.vovv[ka, kk, kc2]
-                         - eris.vovv[ka, kk, kd].transpose(0, 1, 3, 2))
-                tau1 = t2[ki, kk, kc2].copy()
-                if ki == kc2 and kk == kd:
-                    tau1 += binary(cc, 't1.outer_sv', t1[ki], t1[kk], (ki, kk, kc2, kd))
-                r1[ka] += binary(cc, 't1.svovv', svovv, tau1, (ka, ki, kk, kc2, kd))
-                kl = kconserv[ki, kk, kc2]
-                sooov = (2 * eris.ooov[kk, kl, ki]
-                         - eris.ooov[kl, kk, ki].transpose(1, 0, 2, 3))
-                tau2 = t2[kk, kl, ka].copy()
-                if kk == ka and kl == kc2:
-                    tau2 += binary(cc, 't1.outer_so', t1[ka], t1[kc2], (kk, kl, ka, kc2))
-                r1[ka] -= binary(cc, 't1.sooov', sooov, tau2, (ka, kk, kl, ki, kc2))
+        outer = t1_outer[ka, ka].transpose(1, 0, 2, 3)
+        r1[ka] -= 2 * binary(cc, 't1.fock_t1t1', fov[ka], outer, (ka,))
+        r1[ka] += binary(cc, 't1.fvv', Fvv[ka], t1[ka], (ka,))
+        r1[ka] -= binary(cc, 't1.foo', Foo[ka], t1[ka], (ka,))
+
+    tau_term = (2 * t2[s_row, r_col, s_row]
+                - t2[r_col, s_row, s_row].transpose(0, 1, 3, 2, 4, 5))
+    tau_term[k_all, k_all] += t1_outer[k_all, k_all].transpose(0, 1, 2, 4, 3)
+    r1 += binary(cc, 't1.fov_theta', Fov, tau_term, ())
+
+    vertex = (2 * eris.voov[r_col, s_row, r_col]
+              - eris.ovov[s_row, r_col, r_col].transpose(0, 1, 3, 2, 4, 5))
+    r1 += binary(cc, 't1.w', vertex, t1, ())
+
+    outer_sv = binary(cc, 't1.outer_sv', t1, t1, ())
+    tau1 = t2.copy()
+    tau1[r_col, s_row, r_col] += outer_sv
+    for ka in range(nkpts):
+        kd_idx = kconserv[ka, s_row, r_col]
+        svovv = (2 * eris.vovv[ka]
+                 - eris.vovv[ka, r_col, kd_idx].transpose(0, 1, 2, 3, 5, 4))
+        r1[ka] += binary(cc, 't1.svovv', svovv, tau1[ka], (ka,))
+
+    outer_so = binary(cc, 't1.outer_so', t1, t1, ())
+    tau2 = t2.copy()
+    tau2[r_col, s_row, r_col] += outer_so
+    for ka in range(nkpts):
+        sooov = (2 * eris.ooov[:, :, ka]
+                 - eris.ooov[s_row, r_col, ka].transpose(0, 1, 3, 2, 4, 5))
+        r1[ka] -= binary(cc, 't1.sooov', sooov, tau2[:, :, ka], (ka,))
     return r1
 
 
-def _add_permuted(target, ki, kj, ka, kb, value):
-    target[ki, kj, ka] += value
-    target[kj, ki, kb] += value.transpose(1, 0, 3, 2)
+def _add_permuted_all(target, value, kconserv):
+    nkpts = target.shape[0]
+    k_all = numpy.arange(nkpts)
+    ki = k_all[:, None, None]
+    kj = k_all[None, :, None]
+    ka = k_all[None, None, :]
+    kb = kconserv[ki, ka, kj]
+    target += value
+    target[kj, ki, kb] += value.transpose(0, 1, 2, 4, 3, 6, 5)
 
 
 def _t2_residual(cc, t1, t2, eris, imd):
     nkpts, nocc, nvir = t1.shape
     kconserv = cc.khelper.kconserv
+    k_all = numpy.arange(nkpts)
+    r_col = k_all[:, None]
+    s_row = k_all[None, :]
     r2 = numpy.asarray(eris.oovv).conj().copy()
+    r2_perm = numpy.zeros_like(r2)
     Woooo, Wvvvv = imd['Woooo'], imd['Wvvvv']
     Loo, Lvv = imd['Loo'], imd['Lvv']
 
-    for ki, kj, ka in kpts_helper.loop_kkk(nkpts):
-        kb = kconserv[ki, ka, kj]
-        value = numpy.zeros((nocc, nocc, nvir, nvir), dtype=t2.dtype)
-        for kl in range(nkpts):
-            kk = kconserv[kj, kl, ki]
-            tau = t2[kk, kl, ka].copy()
-            if kl == kb and kk == ka:
-                tau += _outer(cc, t1[ka], t1[kb], (kk, kl, ka, kb))
-            value += .5 * binary(cc, 't2.oooo', Woooo[kk, kl, ki], tau,
-                                 (kk, kl, ki, kj, ka, kb))
-        _add_permuted(r2, ki, kj, ka, kb, value)
+    t1_outer = _outer(cc, t1, t1, ())
+    tau = t2.copy()
+    tau[r_col, s_row, r_col] += t1_outer
 
-    for ka, kb, kc in kpts_helper.loop_kkk(nkpts):
-        kd = kconserv[ka, kc, kb]
-        for ki in range(nkpts):
-            kj = kconserv[ka, ki, kb]
-            tau = t2[ki, kj, kc].copy()
-            if ki == kc and kj == kd:
-                tau += _outer(cc, t1[ki], t1[kj], (ki, kj, kc, kd))
-            r2[ki, kj, ka] += binary(cc, 't2.vvvv', Wvvvv[ka, kb, kc], tau,
-                                      (ki, kj, ka, kb, kc, kd))
+    for Q in range(nkpts):
+        pp_Q = _pp_partner(kconserv, Q)
+        A = Woooo[r_col, pp_Q[r_col], s_row]
+        B = tau[r_col, pp_Q[r_col], s_row]
+        r2_perm[r_col, pp_Q[r_col], s_row] += .5 * binary(cc, 't2.oooo', A, B, (Q,))
 
-    for ki, kj, ka in kpts_helper.loop_kkk(nkpts):
-        kb = kconserv[ki, ka, kj]
-        value = binary(cc, 't2.lvv', Lvv[ka], t2[ki, kj, ka], (ki, kj, ka, kb))
-        value -= binary(cc, 't2.loo', Loo[ki], t2[ki, kj, ka], (ki, kj, ka, kb))
-        kc = kconserv[ka, ki, kb]
-        virtual = numpy.asarray(eris.vovv[kc, ki, kb]).transpose(3, 2, 1, 0).conj()
-        virtual -= binary(cc, 't2.virtual_dress', eris.ovov[ka, kb, ki], t1[ka],
-                          (ka, kb, ki, kc))
-        value += binary(cc, 't2.virtual', virtual, t1[kj], (ki, kj, ka, kb, kc))
-        kk = kconserv[ki, ka, kj]
-        occupied = numpy.asarray(eris.ooov[kj, ki, kk]).transpose(3, 2, 1, 0).conj()
-        occupied += binary(cc, 't2.occupied_dress', eris.voov[ka, kk, ki], t1[kj],
-                           (ki, kj, ka, kb, kk))
-        value -= binary(cc, 't2.occupied', occupied, t1[kb], (ki, kj, ka, kb, kk))
-        _add_permuted(r2, ki, kj, ka, kb, value)
+    for Q in range(nkpts):
+        pp_Q = _pp_partner(kconserv, Q)
+        A = Wvvvv[r_col, pp_Q[r_col], s_row]
+        B = tau[r_col, pp_Q[r_col], s_row]
+        r2[r_col, pp_Q[r_col], s_row] += binary(cc, 't2.vvvv', A, B, (Q,))
+
+    for ka in range(nkpts):
+        r2_perm[:, :, ka] += binary(cc, 't2.lvv', Lvv[ka], t2[:, :, ka], (ka,))
+    for ki in range(nkpts):
+        r2_perm[ki] -= binary(cc, 't2.loo', Loo[ki], t2[ki], (ki,))
+
+    ka_3 = k_all[:, None, None]
+    kb_3 = k_all[None, :, None]
+    ki_3 = k_all[None, None, :]
+    kc_3 = kconserv[ka_3, ki_3, kb_3]
+    virtual = eris.vovv[kc_3, ki_3, kb_3].transpose(0, 1, 2, 6, 5, 4, 3).conj().copy()
+    for ka in range(nkpts):
+        virtual[ka] -= binary(cc, 't2.virtual_dress', eris.ovov[ka], t1[ka], (ka,))
+    for kj in range(nkpts):
+        kb_idx = kconserv[r_col, s_row, kj]
+        r2_perm[:, kj, :] += binary(
+            cc, 't2.virtual', virtual[s_row, kb_idx, r_col], t1[kj], (kj,))
+
+    ki_3 = k_all[:, None, None]
+    kj_3 = k_all[None, :, None]
+    ka_3 = k_all[None, None, :]
+    kk_3 = kconserv[ki_3, ka_3, kj_3]
+    occupied = eris.ooov[kj_3, ki_3, kk_3].transpose(0, 1, 2, 6, 5, 4, 3).conj().copy()
+    for kj in range(nkpts):
+        kk_idx = kconserv[r_col, s_row, kj]
+        occupied[:, kj, :] += binary(
+            cc, 't2.occupied_dress', eris.voov[s_row, kk_idx, r_col], t1[kj], (kj,))
+    for kb in range(nkpts):
+        kj_idx = kconserv[s_row, r_col, kb]
+        r2_perm[r_col, kj_idx, s_row] -= binary(
+            cc, 't2.occupied', occupied[r_col, kj_idx, s_row], t1[kb], (kb,))
 
     Wvoov, Wvovo = imd['Wvoov'], imd['Wvovo']
-    for ki, kj, ka in kpts_helper.loop_kkk(nkpts):
-        kb = kconserv[ki, ka, kj]
-        value = numpy.zeros((nocc, nocc, nvir, nvir), dtype=t2.dtype)
-        for kk in range(nkpts):
-            kc = kconserv[ka, ki, kk]
-            vertex = (2 * Wvoov[ka, kk, ki]
-                      - Wvovo[ka, kk, kc].transpose(0, 1, 3, 2))
-            value += binary(cc, 't2.wvoov_wvovo', vertex, t2[kk, kj, kc],
-                            (ki, kj, ka, kb, kk, kc))
-            value -= binary(cc, 't2.wvoov_exchange', Wvoov[ka, kk, ki],
-                            t2[kk, kj, kb], (ki, kj, ka, kb, kk, kc))
-            kc = kconserv[kk, ka, kj]
-            value -= binary(cc, 't2.wvovo_exchange', Wvovo[kb, kk, kc],
-                            t2[kk, kj, ka], (ki, kj, ka, kb, kk, kc))
-        _add_permuted(r2, ki, kj, ka, kb, value)
+    for q in range(nkpts):
+        ki_r = _ph_minus(kconserv, q)[:, None]
+        kc_s = _ph_plus(kconserv, q)[None, :]
+        kc_col = _ph_plus(kconserv, q)[:, None]
+        kb_t = _ph_minus(kconserv, q)[None, :]
+        Wvoov_q = Wvoov[r_col, s_row, ki_r]
+        vertex = (2 * Wvoov_q
+                  - Wvovo[r_col, s_row, kc_s].transpose(0, 1, 2, 3, 5, 4))
+        r2_perm[ki_r, s_row, r_col] += binary(
+            cc, 't2.wvoov_wvovo', vertex, t2[r_col, s_row, kc_col], (q,))
+        r2_perm[ki_r, s_row, r_col] -= binary(
+            cc, 't2.wvoov_exchange', Wvoov_q, t2[r_col, s_row, kb_t], (q,))
+        Wvovo_q = Wvovo[r_col, s_row, kc_s]
+        ka_t = _ph_minus(kconserv, q)[None, :]
+        r2_perm[ki_r, s_row, ka_t] -= binary(
+            cc, 't2.wvovo_exchange', Wvovo_q, t2[r_col, s_row, ka_t], (q,))
+
+    _add_permuted_all(r2, r2_perm, kconserv)
     return r2
 
 
@@ -418,20 +454,20 @@ def energy_complex(cc, t1, t2, eris):
     '''Evaluate the complex Eq. (32) sum before the native real-part convention.'''
     nkpts, nocc, nvir = t1.shape
     kconserv = cc.khelper.kconserv
-    value = 0j
-    for ki in range(nkpts):
-        value += 2 * binary(cc, 'energy.t1_fov', eris.fock[ki, :nocc, nocc:],
-                            t1[ki], (ki,))
-    for ki in range(nkpts):
-        for kj in range(nkpts):
-            for ka in range(nkpts):
-                kb = kconserv[ki, ka, kj]
-                tau = t2[ki, kj, ka].copy()
-                if ki == ka and kj == kb:
-                    tau += _outer(cc, t1[ki], t1[kj], (ki, kj, ka, kb))
-                vertex = (2 * eris.oovv[ki, kj, ka]
-                          - eris.oovv[ki, kj, kb].transpose(0, 1, 3, 2))
-                value += binary(cc, 'energy.w', tau, vertex, (ki, kj, ka, kb))
+    k_all = numpy.arange(nkpts)
+    r_col = k_all[:, None]
+    s_row = k_all[None, :]
+    value = 2 * binary(cc, 'energy.t1_fov', eris.fock[:, :nocc, nocc:], t1, ())
+    t1_outer = _outer(cc, t1, t1, ())
+    tau = t2.copy()
+    tau[r_col, s_row, r_col] += t1_outer
+    ki_3 = k_all[:, None, None]
+    kj_3 = k_all[None, :, None]
+    ka_3 = k_all[None, None, :]
+    kb_3 = kconserv[ki_3, ka_3, kj_3]
+    vertex = (2 * eris.oovv
+              - eris.oovv[ki_3, kj_3, kb_3].transpose(0, 1, 2, 3, 4, 6, 5))
+    value += binary(cc, 'energy.w', tau, vertex, ())
     return value / nkpts
 
 

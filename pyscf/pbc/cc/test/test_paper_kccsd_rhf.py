@@ -139,7 +139,7 @@ class KnownValues(unittest.TestCase):
         self.assertEqual(paper_kccsd_rhf.CASES['t2.wvoov_exchange'].coefficient, '-1')
 
     def test_updates_and_energy(self):
-        for nkpts in (1, 2):
+        for nkpts in (1, 2, 3):
             cc, eris, t1, t2 = make_fixture(nkpts)
             ref1, ref2 = kccsd_rhf.update_amps(cc, t1, t2, eris)
             got1, got2 = paper_kccsd_rhf.update_amps(cc, t1, t2, eris)
@@ -171,6 +171,7 @@ class KnownValues(unittest.TestCase):
             self.assertFalse(rec.truncated)
             sizes = dict(zip('ijklmn', [cc.nocc] * 6))
             sizes.update(dict(zip('abcdef', [cc.nmo - cc.nocc] * 6)))
+            sizes.update(dict(zip('rst', [cc.nkpts] * 3)))
             for call in rec.calls:
                 case = paper_kccsd_rhf.CASES[call['case']]
                 arrays = {}
@@ -188,7 +189,7 @@ class KnownValues(unittest.TestCase):
             self.assertEqual(manifest['system']['naux'], 0)
 
     def test_backend(self):
-        cc, eris, t1, t2 = make_fixture(2)
+        cc, eris, t1, t2 = make_fixture(3)
         ref1, ref2 = paper_kccsd_rhf.update_amps(cc, t1, t2, eris)
         cc.binary_backend = tensordot_contract
         got1, got2 = paper_kccsd_rhf.update_amps(cc, t1, t2, eris)

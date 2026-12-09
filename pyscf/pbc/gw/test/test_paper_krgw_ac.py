@@ -166,6 +166,34 @@ class KnownValues(unittest.TestCase):
         native = krgw_ac.get_sigma_exchange(native_gw)
         self.assertLess(maxabs(paper, native), 1e-10)
 
+    def test_kernel_vs_native_3kpts(self):
+        kpts3 = cell.make_kpts([3, 1, 1], scaled_center=[.125, .2, .075])
+        mf3 = scf.KRHF(cell, kpts3).density_fit(auxbasis='weigend')
+        mf3.conv_tol = 1e-11
+        mf3.run()
+        assert mf3.converged
+        g_ref = krgw_ac.KRGWAC(mf3)
+        g_ref.fc = False
+        g_ref.nw = 6
+        g_ref.ac_pade_npts = 4
+        g_ref.qpe_linearized = True
+        g_ref.fullsigma = True
+        g_ref.rdm = True
+        g_ref.gw_route = 'pyscf'
+        g_ref.kernel()
+        g_pap = krgw_ac.KRGWAC(mf3)
+        g_pap.fc = False
+        g_pap.nw = 6
+        g_pap.ac_pade_npts = 4
+        g_pap.qpe_linearized = True
+        g_pap.fullsigma = True
+        g_pap.rdm = True
+        g_pap.gw_route = 'paper'
+        g_pap.kernel()
+        self.assertLess(maxabs(g_pap.vk, g_ref.vk), 1e-10)
+        self.assertLess(maxabs(g_pap.sigmaI, g_ref.sigmaI), 1e-10)
+        self.assertLess(maxabs(g_pap.mo_energy, g_ref.mo_energy), 1e-9)
+
     def test_recorder(self):
         nkpts = len(mf.kpts)
         nao = cell.nao_nr()
@@ -173,7 +201,7 @@ class KnownValues(unittest.TestCase):
         nvir = nao - nocc
         naux = mf.with_df.get_naoaux()
         sizes = dict(P=naux, Q=naux, i=nocc, j=nocc, a=nvir, b=nvir,
-                     m=nao, n=nao, p=nao, q=nao, l=nao)
+                     m=nao, n=nao, p=nao, q=nao, l=nao, r=nkpts)
         with tempfile.TemporaryDirectory() as tmp:
             with paper_gw.record_binary(tmp, kptij=(0, 1), print_calls=False,
                                         system={'basis': 'gth-dzvp'}) as rec:
@@ -182,10 +210,10 @@ class KnownValues(unittest.TestCase):
                     paper_gw, freqs, wts, ef, mo_energy,
                     orbs=list(range(nao)), kptlist=list(range(nkpts)), fullsigma=True)
             self.assertIsNone(paper_gw._binary_recorder)
-            self.assertEqual(rec.n_calls_per_case['sigma.exchange'], nkpts**2)
+            self.assertEqual(rec.n_calls_per_case['sigma.exchange'], nkpts)
             self.assertEqual(rec.n_calls_per_case['response.polarizability'],
-                             nkpts**2 * NW)
-            self.assertEqual(rec.n_calls_per_case['screened.left'], nkpts**2 * NW)
+                             nkpts * NW)
+            self.assertEqual(rec.n_calls_per_case['screened.left'], nkpts * NW)
             self.assertEqual(rec.n_calls_per_case['sigma.contract'], nkpts**2 * NW)
             self.assertEqual(rec.n_calls_per_case['sigma.green'],
                              nkpts**2 * NW * (NW + 1))
@@ -193,8 +221,14 @@ class KnownValues(unittest.TestCase):
             self.assertEqual(set(call['case'] for call in rec.calls),
                              set(paper_krgw_ac.CASES))
             for call in rec.calls:
-                self.assertEqual(tuple(call['kptij']), (0, 1))
                 case = paper_krgw_ac.CASES[call['case']]
+                if call['case'] in ('response.polarizability', 'screened.left'):
+                    self.assertEqual(tuple(call['kptij']), ())
+                    self.assertIn(call['q'], (0, 1))
+                elif call['case'] == 'sigma.exchange':
+                    self.assertIn(tuple(call['kptij']), ((0,), (1,)))
+                else:
+                    self.assertEqual(tuple(call['kptij']), (0, 1))
                 arrays = {}
                 for role, labels in (('A', case.a), ('B', case.b), ('C', case.c)):
                     arr = numpy.load(os.path.join(tmp, call[role]['file']))

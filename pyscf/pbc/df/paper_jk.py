@@ -39,12 +39,16 @@ chemistry* (2026), arXiv:2607.28554:
                           v^P_{i\mu}(k_1,k_2)^* v^P_{i\nu}(k_1,k_2)
 
 Every step is ONE binary contraction ``C <- einsum(equation, A, B)`` on whole
-tensors (:func:`binary`).  One k-point pair of the three-center tensor
-``GDF(k1,k2)[P,u,v]`` is read at a time and held whole; nothing is blocked over
-auxiliary functions or k-points, unlike the default implementation in
-``df_jk``.  ``GDF(k1,k2)`` is what ``mydf.sr_loop((k1,k2), compact=False)``
-yields: AO index ``u`` belongs to ``k1``, ``v`` to ``k2``.  The auxiliary
-functions ``P`` carry no momentum.
+tensors (:func:`binary`).  Under the corpus conserved-sector algebraic-reuse
+rule (Rule 2A), momentum indices that are contracted (``K``) or give
+``Nk``-fold operand reuse (``M``/``N``) enter the binary with domain ``nk``
+(label ``r``): ``coulomb.aux_density`` (``rPuv,rvu->P``), ``coulomb.matrix``
+(``P,rPuv->ruv``), ``exchange.matrix`` (``rPiu,rPiv->uv`` for fixed ``k2``),
+and the Eq. (84) energy contractions (``ruv,rvu->``).  Pure-batch momentum
+loops (``density.occupied``, shared ``ao2mo.occupied``) remain call metadata.
+``GDF(k1,k2)`` is what ``mydf.sr_loop((k1,k2), compact=False)`` yields: AO
+index ``u`` belongs to ``k1``, ``v`` to ``k2``.  The auxiliary functions ``P``
+carry no momentum.
 
 The three-center factors are inputs of this module; the metric whitening and
 the integral generation are those of :class:`pyscf.pbc.df.GDF`.
@@ -108,26 +112,30 @@ AO2MO_CORPUS = 'cd_ri_ao2mo_corpus'
 Case = namedtuple('Case', ['equation', 'a', 'b', 'c', 'coefficient', 'corpus', 'case_id',
                            'corpus_coefficient'], defaults=[None])
 CASES = {
-    'density.occupied':    Case('ui,vi->uv',   'ui',  'vi',  'uv',  '+2',
+    'density.occupied':    Case('ui,vi->uv',     'ui',   'vi',   'uv',  '+2',
                                 PBC_CORPUS, 'density.occupied'),
-    'coulomb.aux_density': Case('Puv,vu->P',   'Puv', 'vu',  'P',   '+1/Nk',
+    'coulomb.aux_density': Case('rPuv,rvu->P',   'rPuv', 'rvu',  'P',   '+1/Nk',
                                 PBC_CORPUS, 'coulomb.aux_density'),
-    'coulomb.matrix':      Case('P,Puv->uv',   'P',   'Puv', 'uv',  '+1',
+    'coulomb.matrix':      Case('P,rPuv->ruv',   'P',    'rPuv', 'ruv', '+1',
                                 PBC_CORPUS, 'coulomb.matrix'),
     # Eq. (86a) is tabled once for all methods, in the AO-to-MO corpus
-    'ao2mo.occupied':      Case('Pvu,vi->Piu', 'Pvu', 'vi',  'Piu', '+1',
+    'ao2mo.occupied':      Case('Pvu,vi->Piu',   'Pvu',  'vi',   'Piu', '+1',
                                 AO2MO_CORPUS, 'df.mo_occ_left'),
-    'exchange.matrix':     Case('Piu,Piv->uv', 'Piu', 'Piv', 'uv',  '+2/Nk',
+    'exchange.matrix':     Case('rPiu,rPiv->uv', 'rPiu', 'rPiv', 'uv',  '+2/Nk',
                                 PBC_CORPUS, 'exchange.matrix'),
-    'energy.hcore':        Case('uv,vu->',     'uv',  'vu',  '',    '+1/Nk',
+    'energy.hcore':        Case('ruv,rvu->',     'ruv',  'rvu',  '',    '+1/Nk',
                                 PBC_CORPUS, 'energy.hcore'),
-    'energy.coulomb':      Case('uv,vu->',     'uv',  'vu',  '',    '+1/(2Nk)',
+    'energy.coulomb':      Case('ruv,rvu->',     'ruv',  'rvu',  '',    '+1/(2Nk)',
                                 PBC_CORPUS, 'energy.coulomb'),
     # the coefficient of Eq. (84); the corpus tables -1/(2Nk) for this binary
-    'energy.exchange':     Case('uv,vu->',     'uv',  'vu',  '',    '-1/(4Nk)',
+    'energy.exchange':     Case('ruv,rvu->',     'ruv',  'rvu',  '',    '-1/(4Nk)',
                                 PBC_CORPUS, 'energy.exchange', '-1/(2Nk)'),
 }
-# The two-k-point cases whose pairs carry no momentum, (k, k) for every k-point
+# Cases whose k-point axis is fused over the full k-mesh (kptij == ())
+FULL_MESH_CASES = frozenset([
+    'coulomb.aux_density', 'coulomb.matrix',
+    'energy.hcore', 'energy.coulomb', 'energy.exchange',
+])
 DIAGONAL_CASES = frozenset(['coulomb.aux_density', 'coulomb.matrix'])
 # The density built from orbitals and the density given by the caller (tagged
 # with mo_coeff) should agree to this relative tolerance
@@ -186,6 +194,27 @@ def load_pair(mydf, kpti, kptj):
     return numpy.concatenate([sign * (LpqR + 1j * LpqI).reshape(-1, nao, nao)
                               for LpqR, LpqI, sign in
                               mydf.sr_loop((kpti, kptj), compact=False, blksize=naux)])
+
+
+def load_diag_pairs(mydf, kpts):
+    '''``GDF(k, k)[k, P, u, v]`` for all zero-momentum pairs ``(k, k)``, shape
+    ``(nkpts, naux, nao, nao)``, complex.'''
+    cell = mydf.cell
+    nao = cell.nao_nr()
+    nkpts = len(kpts)
+    if mydf._cderi is None:
+        mydf.build(j_only=mydf._j_only)
+    naux = mydf.get_naoaux()
+    need = nkpts * naux * nao * nao * 16 / 1e6
+    avail = mydf.max_memory - lib.current_memory()[0]
+    if need > avail:
+        raise MemoryError(
+            'The paper route holds the diagonal three-center tensor whole: '
+            '(nkpts, naux, nao, nao) = (%d, %d, %d, %d) needs %.0f MB but '
+            'only %.0f MB are left of max_memory = %d MB. Raise max_memory '
+            "or use jk_route = 'pyscf'."
+            % (nkpts, naux, nao, nao, need, avail, mydf.max_memory))
+    return numpy.stack([load_pair(mydf, kpts[k], kpts[k]) for k in range(nkpts)], axis=0)
 
 
 def occupied_from_dm(dm):
@@ -314,28 +343,34 @@ def get_jk(mydf, dm_kpts, hermi=1, kpts=None, kpts_band=None, with_j=True, with_
 
     vj = vk = None
     if with_j:
-        # Eq. (85a): the density is summed over the zero-momentum pairs (kp, k).
-        # A pair carries kpti - kptj, so kp = k.
-        rho = numpy.zeros(naux, dtype=numpy.complex128)
-        for k in range(nkpts):
-            kp = k
-            rho += binary(mydf, 'coulomb.aux_density',
-                          load_pair(mydf, kpts[kp], kpts[k]), dm[k], (kp, k))
-        rho /= nkpts
-        # Eq. (85b)
-        vj = numpy.zeros(dm.shape, dtype=numpy.complex128)
-        for k in range(nkpts):
-            vj[k] = binary(mydf, 'coulomb.matrix', rho, load_pair(mydf, kpts[k], kpts[k]), (k, k))
+        # Eqs. (85a) and (85b) over the zero-momentum pairs (k, k)
+        gdf_diag = load_diag_pairs(mydf, kpts)
+        rho = binary(mydf, 'coulomb.aux_density', gdf_diag, dm, ()) / nkpts
+        vj = binary(mydf, 'coulomb.matrix', rho, gdf_diag, ())
 
     if with_k:
-        # Eqs. (86a) and (86b)
+        # Eqs. (86a) and (86b): ao2mo.occupied is pure-batch over (k1, k2);
+        # exchange.matrix contracts k1 inside one binary per k2.
+        nao = dm.shape[1]
+        nocc_max = max((c.shape[1] for c in coeff_occ), default=0)
+        need = nkpts * naux * nocc_max * nao * 16 / 1e6
+        avail = mydf.max_memory - lib.current_memory()[0]
+        if need > avail:
+            raise MemoryError(
+                'The paper route holds the occupied-transformed factor for one k2: '
+                '(nkpts, naux, nocc, nao) = (%d, %d, %d, %d) needs %.0f MB but '
+                'only %.0f MB are left of max_memory = %d MB.'
+                % (nkpts, naux, nocc_max, nao, need, avail, mydf.max_memory))
         vk = numpy.zeros(dm.shape, dtype=numpy.complex128)
-        for k1 in range(nkpts):
-            c1 = coeff_occ[k1].conj()
-            for k2 in range(nkpts):
+        for k2 in range(nkpts):
+            occ_stack = numpy.zeros((nkpts, naux, nocc_max, nao), dtype=numpy.complex128)
+            for k1 in range(nkpts):
+                c1 = coeff_occ[k1].conj()
                 occ = binary(mydf, 'ao2mo.occupied',
                              load_pair(mydf, kpts[k1], kpts[k2]), c1, (k1, k2))
-                vk[k2] += 2 * binary(mydf, 'exchange.matrix', occ.conj(), occ, (k1, k2)) / nkpts
+                occ_stack[k1, :, :occ.shape[1], :] = occ
+            vk[k2] = 2 * binary(mydf, 'exchange.matrix',
+                                occ_stack.conj(), occ_stack, (k2,)) / nkpts
         if exxdiv == 'ewald' and mydf.cell.dimension != 0:
             df_jk._ewald_exxdiv_for_G0(mydf.cell, kpts, dms, vk[None], None)
 
@@ -348,9 +383,9 @@ def get_jk(mydf, dm_kpts, hermi=1, kpts=None, kpts_band=None, with_j=True, with_
 
 
 def energy_elec(mydf, dm_kpts, hcore, vj, vk):
-    '''The three energy terms of Eq. (84), each one binary contraction
-    ``uv,vu->`` per k-point, summed over the k-points with the weights of the
-    equation (Hartree): ``E_h = Nk^-1 sum_k D(k) . h(k)``,
+    '''The three energy terms of Eq. (84), each one full-mesh binary contraction
+    ``ruv,rvu->`` weighted by ``Nk^-1``, ``(2Nk)^-1`` and ``-(4Nk)^-1``
+    (Hartree): ``E_h = Nk^-1 sum_k D(k) . h(k)``,
     ``E_J = (2Nk)^-1 sum_k D(k) . J(k)`` and
     ``E_K = -(4Nk)^-1 sum_k D(k) . K(k)``.  Their sum is the electronic energy
     of the J and K passed in.  For the bare matrices of Eqs. (85b) and (86b),
@@ -362,11 +397,13 @@ def energy_elec(mydf, dm_kpts, hcore, vj, vk):
     nkpts = len(kpts)
     if len(dm_kpts) != nkpts:
         raise ValueError('The density and the DF object must have the same k-points.')
-    e_h = e_j = e_k = 0.
-    for k in range(nkpts):
-        e_h += float(binary(mydf, 'energy.hcore', dm_kpts[k], hcore[k], (k,)).real) / nkpts
-        e_j += float(binary(mydf, 'energy.coulomb', dm_kpts[k], vj[k], (k,)).real) / (2 * nkpts)
-        e_k -= float(binary(mydf, 'energy.exchange', dm_kpts[k], vk[k], (k,)).real) / (4 * nkpts)
+    dm = numpy.asarray(dm_kpts, dtype=numpy.complex128)
+    h1 = numpy.asarray(hcore, dtype=numpy.complex128)
+    j_mat = numpy.asarray(vj, dtype=numpy.complex128)
+    k_mat = numpy.asarray(vk, dtype=numpy.complex128)
+    e_h = float(binary(mydf, 'energy.hcore', dm, h1, ()).real) / nkpts
+    e_j = float(binary(mydf, 'energy.coulomb', dm, j_mat, ()).real) / (2 * nkpts)
+    e_k = -float(binary(mydf, 'energy.exchange', dm, k_mat, ()).real) / (4 * nkpts)
     return e_h, e_j, e_k
 
 
@@ -388,6 +425,8 @@ def _macs(case, A, B):
 
 
 def _stem(case_id, kptij):
+    if not kptij:
+        return '%s__kall' % case_id
     return '%s__k%s' % (case_id, '-'.join(str(k) for k in kptij))
 
 
@@ -497,11 +536,12 @@ class BinaryRecorder(lib.StreamObject):
         elif self.kptij == 'all':
             selected = True
         else:
-            selected = kptij == self.kptij
-            if len(kptij) == 1 or case_id in DIAGONAL_CASES:
-                # one-k-point cases, and the Coulomb pairs, which momentum
-                # conservation pins to (k, k): one call per requested k-point
+            if len(kptij) == 0:
+                selected = True
+            elif len(kptij) == 1:
                 selected = kptij[0] in self.kptij
+            else:
+                selected = kptij == self.kptij
 
         saved = ''
         if selected:
